@@ -22,7 +22,8 @@ UA = {"User-Agent": "Mozilla/5.0 (compatible; BDNewsDesk/3.0)"}
 
 # ---- tuning (override with env vars / GitHub Actions variables) ----
 MAX_PER_RUN = int(os.getenv("MAX_PER_RUN", "1"))
-MAX_PER_DAY = int(os.getenv("MAX_PER_DAY", "24"))
+MAX_PER_DAY = int(os.getenv("MAX_PER_DAY", "30"))
+MIN_GAP_MIN = int(os.getenv("MIN_GAP_MIN", "40"))             # spread drafts out; breaking news ignores this
 MAX_AGE_MIN = int(os.getenv("MAX_AGE_MIN", "180"))
 MIN_SCORE = float(os.getenv("MIN_SCORE", "1"))
 QUOTE_CHANCE = float(os.getenv("QUOTE_CHANCE", "0.3"))
@@ -689,8 +690,13 @@ def main():
           f"{[round(sc, 1) for sc, _ in ranked[:5]]} | MIN_SCORE={MIN_SCORE} | quiet hours={quiet} | "
           f"already sent={len(state['posted'])}")
     sent = 0
+    last_sent = max(state["log"], default=0)
     for sc, g in ranked:
         if sent >= min(MAX_PER_RUN, room) or sc < MIN_SCORE:
+            break
+        wait = MIN_GAP_MIN * 60 - (time.time() - last_sent)
+        if sc < BREAKING_AT and wait > 0:
+            print(f"spacing drafts out: next normal draft in about {int(wait / 60) + 1} min (breaking news ignores this)")
             break
         if quiet and sc < BREAKING_AT:
             print("skipped (quiet hours, not breaking):", g[0]["title"][:70])
