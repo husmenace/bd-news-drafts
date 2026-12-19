@@ -28,7 +28,13 @@ MIN_SCORE = float(os.getenv("MIN_SCORE", "2"))
 QUOTE_CHANCE = float(os.getenv("QUOTE_CHANCE", "0.3"))
 OUTPUT_LANG = os.getenv("OUTPUT_LANG", "bn")                  # bn | en
 REPLY_PACK = os.getenv("REPLY_PACK", "1") == "1"
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")   # kept as a later fallback
+# Fast models first (the bigger Flash model was too slow and timed out), then fallbacks.
+AI_MODELS = [m.strip() for m in os.getenv("AI_MODELS", "gemini-3.5-flash-lite,gemini-3.1-flash-lite").split(",") if m.strip()]
+for _m in (GEMINI_MODEL, "gemini-3.6-flash"):
+    if _m and _m not in AI_MODELS:
+        AI_MODELS.append(_m)
+GEMINI_TIMEOUT = int(os.getenv("GEMINI_TIMEOUT", "50"))
 LOOP_MINUTES = float(os.getenv("LOOP_MINUTES", "0"))          # >0: keep running this long (see workflow)
 LOOP_INTERVAL_MIN = float(os.getenv("LOOP_INTERVAL_MIN", "5"))
 QUIET_START, QUIET_END = 0, 6                                 # Bangladesh time; breaking news still sent
@@ -299,36 +305,63 @@ def parse_json(text):
         return json.loads(m.group(0)) if m else None
 
 
+_dead_models = set()      # models that timed out or do not exist; skipped for the rest of this job
+_no_thinking_cfg = set()  # models that rejected the "thinking" setting
+LAST_MODEL = [None]
+
+
+def _gemini_once(model, key, system, user, thinking):
+    cfg = {"temperature": 0.85, "maxOutputTokens": 4096, "responseMimeType": "application/json"}
+    if thinking:
+        cfg["thinkingConfig"] = {"thinkingLevel": "low"}   # faster answers
+    body = {"systemInstruction": {"parts": [{"text": system}]},
+            "contents": [{"role": "user", "parts": [{"text": user}]}],
+            "generationConfig": cfg}
+    return requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                         json=body, headers={"x-goog-api-key": key}, timeout=GEMINI_TIMEOUT)
+
+
 def gemini_json(system, user):
     key = os.getenv("GEMINI_API_KEY")
     if not key:
         return None
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
-    body = {
-        "systemInstruction": {"parts": [{"text": system}]},
-        "contents": [{"role": "user", "parts": [{"text": user}]}],
-        "generationConfig": {"temperature": 0.85, "maxOutputTokens": 4096, "responseMimeType": "application/json"},
-    }
-    r = None
-    for attempt in range(2):
-        try:
-            r = requests.post(url, json=body, headers={"x-goog-api-key": key}, timeout=60)
-        except Exception as e:
-            print("gemini request failed:", e)
-            return None
-        if r.status_code in (429, 500, 503) and attempt == 0:
-            time.sleep(6)
+    for model in AI_MODELS:
+        if model in _dead_models:
             continue
-        break
-    if r.status_code != 200:
-        print("gemini error:", r.status_code, r.text[:200])
-        return None
-    try:
-        parts = r.json()["candidates"][0]["content"]["parts"]
-        return parse_json("".join(p.get("text", "") for p in parts))
-    except Exception as e:
-        print("gemini parse failed:", e)
-        return None
+        try:
+            thinking = model not in _no_thinking_cfg
+            r = _gemini_once(model, key, system, user, thinking)
+            if r.status_code == 400 and thinking and "think" in r.text.lower():
+                _no_thinking_cfg.add(model)
+                r = _gemini_once(model, key, system, user, False)
+            if r.status_code in (429, 500, 503):
+                time.sleep(5)
+                r = _gemini_once(model, key, system, user, model not in _no_thinking_cfg)
+        except requests.exceptions.Timeout:
+            print(f"gemini {model} timed out after {GEMINI_TIMEOUT}s; switching model")
+            _dead_models.add(model)
+            continue
+        except Exception as e:
+            print(f"gemini {model} request failed: {e}")
+            _dead_models.add(model)
+            continue
+        if r.status_code in (400, 403, 404):
+            print(f"gemini {model} unavailable ({r.status_code}): {r.text[:150]}")
+            _dead_models.add(model)
+            continue
+        if r.status_code != 200:
+            print(f"gemini {model} error {r.status_code}: {r.text[:150]}; trying next model")
+            continue
+        try:
+            parts = r.json()["candidates"][0]["content"]["parts"]
+            out = parse_json("".join(p.get("text", "") for p in parts))
+        except Exception as e:
+            print(f"gemini {model} answer unreadable: {e}")
+            continue
+        if out is not None:
+            LAST_MODEL[0] = model
+            return out
+    return None
 
 
 LANG_NAME = "Bangla" if OUTPUT_LANG == "bn" else "English"
@@ -622,7 +655,7 @@ def send_reply_desk(t):
 
 # ------------------------------------------------------------------ main
 def bd_hour():
-    return (dt.datetime.utcnow() + dt.timedelta(hours=6)).hour
+    return (dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=6)).hour
 
 
 def main():
@@ -719,7 +752,7 @@ if __name__ == "__main__":
         ok = deliver("✅ Connection works. Drafts will appear here.", [], title="Test")
         print(f"channel={CHANNEL}:", "sent" if ok else "failed")
         ai = gemini_json('Reply with JSON {"ok": true}', "ping")
-        print("gemini:", "works" if ai else "NOT working (check GEMINI_API_KEY / GEMINI_MODEL)")
+        print("gemini:", f"works (model {LAST_MODEL[0]})" if ai else "NOT working (check GEMINI_API_KEY)")
     elif LOOP_MINUTES > 0:
         run_loop()
     else:
