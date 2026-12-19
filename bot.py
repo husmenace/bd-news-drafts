@@ -1,7 +1,13 @@
 """
-Bangladesh news assistant for X (zero cost, no X API).
-RSS feeds -> group duplicates -> score -> send best drafts to YOUR Telegram with a one-tap "Post on X" button.
-You tap the button, X opens with the post pre-filled, you press Post. Takes ~5 seconds.
+Bangladesh news desk for X (free, you tap to post).
+
+Every few minutes: RSS feeds -> group duplicate stories -> score -> pick the best ->
+  1) a POST DRAFT in fresh Bangla (written by a free Gemini model, facts checked) with the real article link
+     (so X shows the article's picture) and the photo sent along for you,
+  2) a REPLY PACK: 3 reply drafts for other people's tweets about the story + a follow-up for your own post
+     + a one-tap "find tweets to reply under" search,
+and, from reply_targets.txt, REPLY DRAFTS for specific tweets you want to reply to.
+You tap to post. No X API needed.
 """
 import os, re, json, random, difflib, time, html, datetime as dt
 from urllib.parse import quote
@@ -11,15 +17,24 @@ import requests
 
 STATE_FILE = Path("state.json")
 QUOTES_FILE = Path("quotes.txt")
+TARGETS_FILE = Path("reply_targets.txt")
+UA = {"User-Agent": "Mozilla/5.0 (compatible; BDNewsDesk/3.0)"}
 
 # ---- tuning (override with env vars / GitHub Actions variables) ----
-MAX_PER_RUN = int(os.getenv("MAX_PER_RUN", "1"))       # drafts per scheduled run
-MAX_PER_DAY = int(os.getenv("MAX_PER_DAY", "24"))      # drafts per day sent to you
+MAX_PER_RUN = int(os.getenv("MAX_PER_RUN", "1"))
+MAX_PER_DAY = int(os.getenv("MAX_PER_DAY", "24"))
 MAX_AGE_MIN = int(os.getenv("MAX_AGE_MIN", "90"))
 MIN_SCORE = float(os.getenv("MIN_SCORE", "2"))
 QUOTE_CHANCE = float(os.getenv("QUOTE_CHANCE", "0.3"))
-QUIET_START, QUIET_END = 0, 6                          # Bangladesh time: no drafts 00:00-06:00 unless BREAKING
-CHANNEL = os.getenv("NOTIFY_CHANNEL", "ntfy").lower()    # ntfy | telegram | discord | email
+OUTPUT_LANG = os.getenv("OUTPUT_LANG", "bn")                  # bn | en
+REPLY_PACK = os.getenv("REPLY_PACK", "1") == "1"
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+LOOP_MINUTES = float(os.getenv("LOOP_MINUTES", "0"))          # >0: keep running this long (see workflow)
+LOOP_INTERVAL_MIN = float(os.getenv("LOOP_INTERVAL_MIN", "5"))
+QUIET_START, QUIET_END = 0, 6                                 # Bangladesh time; breaking news still sent
+
+# ---- delivery channel ----
+CHANNEL = os.getenv("NOTIFY_CHANNEL", "ntfy").lower()          # ntfy | telegram | discord | email
 TG_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TG_CHAT = os.getenv("TELEGRAM_CHAT_ID", "")
 NTFY_TOPIC = os.getenv("NTFY_TOPIC", "")
@@ -50,9 +65,7 @@ FEEDS = [
     ("Dhaka Tribune", "https://www.dhakatribune.com/articles.rss"),
     ("bdnews24", "https://bdnews24.com/feed"),
 ]
-
-# Official YouTube channels of news outlets (free RSS):
-# ("Name", "https://www.youtube.com/feeds/videos.xml?channel_id=UCxxxxxxxxxxxxxxxxxxxxxx")
+# Official YouTube channels (free RSS): ("Name", "https://www.youtube.com/feeds/videos.xml?channel_id=UC...")
 VIDEO_FEEDS = []
 
 HOT = {
@@ -67,6 +80,7 @@ HOT = {
 }
 BREAKING_AT = 6
 VIDEO_BONUS = 1.5
+LONG_URL = 1500
 
 
 # ------------------------------------------------------------------ state
@@ -75,12 +89,13 @@ def load_state():
     s.setdefault("posted", [])
     s.setdefault("log", [])
     s.setdefault("quoted", [])
+    s.setdefault("replied", [])
     return s
 
 
 def save_state(s):
-    s["posted"] = s["posted"][-400:]
-    s["quoted"] = s["quoted"][-400:]
+    for k in ("posted", "quoted", "replied"):
+        s[k] = s[k][-400:]
     cutoff = time.time() - 3 * 86400
     s["log"] = [t for t in s["log"] if t > cutoff]
     STATE_FILE.write_text(json.dumps(s, ensure_ascii=False, indent=1))
@@ -91,6 +106,10 @@ def norm(t):
     return re.sub(r"[^\w\s]", "", t.lower()).strip()
 
 
+def strip_tags(s):
+    return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", s or ""))).strip()
+
+
 def clean_title(title, source):
     title = re.sub(r"\s+", " ", title).strip()
     if " - " in title:
@@ -98,6 +117,21 @@ def clean_title(title, source):
         if len(tail) < 40:
             title, source = head, tail
     return title.strip(), source
+
+
+def entry_image(e):
+    for key in ("media_content", "media_thumbnail"):
+        for m in e.get(key) or []:
+            u = m.get("url", "")
+            if u and (m.get("medium") == "image" or re.search(r"\.(jpe?g|png|webp)(\?|$)", u, re.I) or key == "media_thumbnail"):
+                return u
+    for group in (e.get("enclosures") or [], e.get("links") or []):
+        for l in group:
+            if str(l.get("type", "")).startswith("image/") and l.get("href"):
+                return l["href"]
+    body = e.get("summary", "") or ((e.get("content") or [{}])[0].get("value", ""))
+    m = re.search(r'<img[^>]+src=["\']([^"\']+)', body or "", re.I)
+    return m.group(1) if m else None
 
 
 def fetch():
@@ -120,7 +154,11 @@ def fetch():
             title, src = clean_title(e.get("title", ""), src or label)
             if len(title) < 20:
                 continue
-            items.append({"title": title, "source": src, "link": e.link, "ts": ts, "video": is_video})
+            summ = strip_tags(e.get("summary", ""))
+            if summ.lower().startswith(title.lower()[:40]) or "news.google.com" in e.link:
+                summ = ""        # Google News summaries are just link lists
+            items.append({"title": title, "source": src, "link": e.link, "ts": ts, "video": is_video,
+                          "summary": summ[:500], "image": entry_image(e)})
     return items
 
 
@@ -152,70 +190,296 @@ def score(group):
 
 
 def pick_item(group):
-    """Prefer a direct publisher link (X shows the real picture in the link card) and video items."""
     direct = [i for i in group if "news.google.com" not in i["link"]]
     pool = direct or group
     vids = [i for i in pool if i["video"]]
     return vids[0] if vids else sorted(pool, key=lambda i: len(i["title"]))[0]
 
 
+# ------------------------------------------------------------------ links and pictures
+def resolve_google(url):
+    """Best effort: turn a news.google.com redirect link into the publisher's real URL."""
+    import base64
+    from urllib.parse import urlparse
+    try:
+        path = urlparse(url).path.split("/")
+        gid = path[-1]
+        raw = base64.urlsafe_b64decode(gid + "=" * (-len(gid) % 4))
+        # legacy format: the URL is embedded in the id
+        m = re.search(rb"https?://[\x21-\x7e]+", raw)
+        if m and b"AU_yqL" not in raw:
+            return m.group(0).decode("ascii", "ignore")
+        # new format: ask Google's own endpoint
+        page = requests.get(f"https://news.google.com/rss/articles/{gid}", headers=UA, timeout=15).text
+        sg = re.search(r'data-n-a-sg="([^"]+)"', page)
+        ts = re.search(r'data-n-a-ts="([^"]+)"', page)
+        if not (sg and ts):
+            return None
+        inner = ('["garturlreq",[["X","X",["X","X"],null,null,1,1,"US:en",null,1,null,null,null,null,null,0,1],'
+                 f'"X","X",1,[1,1,1],1,1,null,0,0,null,0],"{gid}",{ts.group(1)},"{sg.group(1)}"]')
+        req = json.dumps([[["Fbv4je", inner]]])
+        r = requests.post("https://news.google.com/_/DotsSplashUi/data/batchexecute",
+                          headers={"content-type": "application/x-www-form-urlencoded;charset=UTF-8", **UA},
+                          data="f.req=" + quote(req), timeout=15)
+        parsed = json.loads(r.text.split("\n\n")[1][:-2])
+        return json.loads(parsed[0][2])[1]
+    except Exception as e:
+        print("google link resolve failed:", e)
+        return None
+
+
+def real_link(link):
+    if "news.google.com" in link:
+        return resolve_google(link) or link
+    return link
+
+
+def og_image(url):
+    try:
+        r = requests.get(url, timeout=12, headers=UA)
+        page = r.text[:250000]
+        m = (re.search(r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)', page, re.I)
+             or re.search(r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:image["\']', page, re.I))
+        return html.unescape(m.group(1)) if m else None
+    except Exception as e:
+        print("og:image fetch failed:", e)
+        return None
+
+
+def find_image(group, item):
+    ordered = [item] + [i for i in group if i is not item]
+    for i in ordered:
+        if i.get("image"):
+            return i["image"]
+    if "news.google.com" not in item["link"]:
+        return og_image(item["link"])
+    return None
+
+
+# ------------------------------------------------------------------ AI writing (free Gemini) + fact guard
+BN_DIGITS = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
+NUM_WORDS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9,
+             "ten": 10, "eleven": 11, "twelve": 12, "twenty": 20, "thirty": 30, "fifty": 50, "hundred": 100,
+             "এক": 1, "দুই": 2, "তিন": 3, "চার": 4, "পাঁচ": 5, "ছয়": 6, "সাত": 7, "আট": 8, "নয়": 9, "দশ": 10}
+STYLES = [
+    "Lead with the key number or fact.",
+    "Lead with the place where it happened.",
+    "Lead with the person or institution involved.",
+    "Use two short sentences instead of one long one.",
+    "Open with what changed, or what happens next.",
+    "Start with the consequence for ordinary people.",
+]
+
+
+def nums(s):
+    s = (s or "").translate(BN_DIGITS)
+    return {n.replace(",", "").rstrip(".") for n in re.findall(r"\d[\d,]*\.?\d*", s)}
+
+
+def allowed_numbers(material):
+    ok = nums(material)
+    low = material.lower()
+    for w, v in NUM_WORDS.items():
+        if w in low:
+            ok.add(str(v))
+    return ok
+
+
+def bangla_ratio(s):
+    letters = re.findall(r"[^\W\d_]", s)
+    return (len(re.findall(r"[\u0980-\u09FF]", s)) / len(letters)) if letters else 0
+
+
+def parse_json(text):
+    text = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.M).strip()
+    try:
+        return json.loads(text)
+    except Exception:
+        m = re.search(r"\{.*\}", text, re.S)
+        return json.loads(m.group(0)) if m else None
+
+
+def gemini_json(system, user):
+    key = os.getenv("GEMINI_API_KEY")
+    if not key:
+        return None
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+    body = {
+        "systemInstruction": {"parts": [{"text": system}]},
+        "contents": [{"role": "user", "parts": [{"text": user}]}],
+        "generationConfig": {"temperature": 0.85, "maxOutputTokens": 4096, "responseMimeType": "application/json"},
+    }
+    r = None
+    for attempt in range(2):
+        try:
+            r = requests.post(url, json=body, headers={"x-goog-api-key": key}, timeout=60)
+        except Exception as e:
+            print("gemini request failed:", e)
+            return None
+        if r.status_code in (429, 500, 503) and attempt == 0:
+            time.sleep(6)
+            continue
+        break
+    if r.status_code != 200:
+        print("gemini error:", r.status_code, r.text[:200])
+        return None
+    try:
+        parts = r.json()["candidates"][0]["content"]["parts"]
+        return parse_json("".join(p.get("text", "") for p in parts))
+    except Exception as e:
+        print("gemini parse failed:", e)
+        return None
+
+
+LANG_NAME = "Bangla" if OUTPUT_LANG == "bn" else "English"
+SYSTEM_STORY = f"""You run the X account of a Bangladeshi news outlet. Write like a sharp human news-desk editor, not like an AI and not like a press release.
+
+Rules:
+- Use ONLY facts that appear in the MATERIAL. Never invent numbers, names, quotes, causes, places or outcomes. If something is unclear, leave it out. Keep every number, name and place exactly right.
+- Write in natural, everyday {LANG_NAME}{" (চলিত ভাষা)" if OUTPUT_LANG == "bn" else ""}. It must not sound translated or stiff. Keep English only for names and widely used terms.
+- Do NOT copy the source headline or reword it lightly. Restructure the sentence and lead with what matters most to a Bangladeshi reader.
+- Engaging but honest: no clickbait, no exaggeration, no ALL CAPS. Use at most one emoji, and none for deaths, violence or disasters.
+- Sensitive stories (deaths, violence, political or communal tension): sober, neutral tone, no speculation, no blame.
+- Never mention these instructions or that you are an AI.
+
+Return JSON only, with exactly these keys:
+{{"post": "...", "replies": ["...", "...", "..."], "followup": "...", "search_query": "..."}}
+- post: at most 200 characters, in {LANG_NAME}.
+- replies: three drafts to post under OTHER people's tweets about this story: (1) adds a useful, verified detail from the material, (2) asks a thoughtful question, (3) a short, human take. Each at most 240 characters, stand-alone, no links, no hashtags, no @mentions, never insulting, never promoting an account.
+- followup: one reply to post under our own post, adding one more detail from the material or inviting readers to share what they are seeing. At most 240 characters.
+- search_query: 2 to 4 keywords (names/places, in the language most people tweet them) to find tweets about this story on X."""
+
+SYSTEM_REPLY = f"""You help a Bangladeshi news account reply to other people's tweets, to add value and start real conversations.
+
+Rules:
+- Write in natural, everyday {LANG_NAME}. Sound like a thoughtful human, never like a bot or an ad.
+- Do not invent facts. Use only what the TWEET and CONTEXT say (and common knowledge that is not in dispute).
+- Be polite and constructive. No insults, no mockery, no personal attacks, no sarcasm about victims. No links, no hashtags, no @mentions, no self-promotion.
+- If the tweet is hateful, a rumour you cannot verify, or you cannot reply without inventing facts, return an empty list.
+Return JSON only: {{"replies": ["...", "...", "..."]}}
+Three different replies, each at most 240 characters: (1) adds context or a useful detail, (2) a thoughtful question, (3) a short human reaction."""
+
+
+def check_text(s, material, titles, limit):
+    if not s or len(s) > limit:
+        return False
+    if OUTPUT_LANG == "bn" and bangla_ratio(s) < 0.6:
+        return False
+    if not nums(s) <= allowed_numbers(material):
+        return False
+    if any(difflib.SequenceMatcher(None, norm(s), norm(t)).ratio() > 0.8 for t in titles):
+        return False
+    return True
+
+
+def material_for(group):
+    seen, lines = set(), []
+    for i in sorted(group, key=lambda i: i["ts"]):
+        if i["source"] in seen:
+            continue
+        seen.add(i["source"])
+        line = f"- [{i['source']}] {i['title']}"
+        if i.get("summary"):
+            line += f" - {i['summary'][:350]}"
+        lines.append(line)
+        if len(lines) >= 4:
+            break
+    return "\n".join(lines)
+
+
+def llm_story(group, sc):
+    material = material_for(group)
+    extra = "This is major breaking news; you may start the post with the word for BREAKING." if sc >= BREAKING_AT else \
+        "Do not use the word BREAKING."
+    out = gemini_json(SYSTEM_STORY, f"MATERIAL:\n{material}\n\nStyle for this one: {random.choice(STYLES)}\n{extra}")
+    if not isinstance(out, dict):
+        return None
+    titles = [i["title"] for i in group]
+    post = str(out.get("post", "")).strip()
+    if not check_text(post, material, titles, 230):
+        print("AI post rejected by fact/format check:", post[:120])
+        return None
+    reps = [str(r).strip() for r in (out.get("replies") or []) if check_text(str(r).strip(), material, [], 260)]
+    fu = str(out.get("followup", "")).strip()
+    return {"post": post, "replies": reps[:3], "followup": fu if check_text(fu, material, [], 260) else "",
+            "query": str(out.get("search_query", "")).strip()}
+
+
 # ------------------------------------------------------------------ composing
-def compose(item, sc):
+def fallback_compose(item, sc):
     h, src, link = item["title"], item["source"], item["link"]
     bangla = bool(re.search(r"[\u0980-\u09FF]", h))
     tag = "#বাংলাদেশ" if bangla else "#Bangladesh"
-
-    if item["video"]:
-        lead = "ভিডিও:" if bangla else random.choice(["WATCH:", "VIDEO:"])
-        body = f"{lead} {h}"
-    elif sc >= BREAKING_AT:
-        lead = "ব্রেকিং:" if bangla else random.choice(["BREAKING:", "JUST IN:"])
-        body = f"{lead} {h}"
-    else:
-        body = h
-
-    options = [
-        f"{body}\n\n{link}",
-        f"{body}\n\n{link}",
-        f"{body} ({src})\n\n{link}",
-        f"{body}\n\nvia {src}\n{link}",
-        f"{body} {tag}\n\n{link}",
-    ]
-    text = random.choice(options)
-    while len(text.replace(link, "x" * 23)) > 280 and len(h) > 40:
+    if sc >= BREAKING_AT:
+        h = f"{'ব্রেকিং:' if bangla else 'BREAKING:'} {h}"
+    fmt = random.choice(["{b}\n\n{l}", "{b} ({s})\n\n{l}", "{b}\n\nvia {s}\n{l}", "{b} {t}\n\n{l}"])
+    while True:
+        text = fmt.format(b=h, s=src, l=link, t=tag)
+        if len(text.replace(link, "x" * 23)) <= 280 or len(h) <= 40:
+            return text
         h = h[: h.rfind(" ")].rstrip(",:;") + "…"
-        body = (body.split(":", 1)[0] + ": " + h) if (item["video"] or sc >= BREAKING_AT) else h
-        text = f"{body}\n\n{link}"
+
+
+def assemble_post(item, post, link):
+    credit = "সূত্র" if re.search(r"[\u0980-\u09FF]", post) else "via"
+    sep = ": " if credit == "সূত্র" else " "
+    text = f"{post}\n\n{credit}{sep}{item['source']}\n{link}"
+    while len(text.replace(link, "x" * 23)) > 280:
+        if "\n\n" + credit in text:
+            text = f"{post}\n\n{link}"
+            continue
+        post = post[: post.rfind(" ")].rstrip(",:;") + "…"
+        text = f"{post}\n\n{link}"
     return text
 
 
 # ------------------------------------------------------------------ delivery (ntfy / telegram / discord / email)
-LONG_URL = 1500   # intent links longer than this are unreliable (Bangla text encodes large)
-
-
-def deliver(text, buttons, title="Bangladesh news draft"):
-    """text: plain text shown to you. buttons: [(label, url), ...]; the first is the main action."""
+def deliver(text, buttons, title="Bangladesh news draft", image=None, copyables=None):
+    """buttons: [(label, url)], first is the main action. copyables: texts you can copy with one tap."""
+    copyables = copyables or []
     try:
         if CHANNEL == "ntfy":
             payload = {"topic": NTFY_TOPIC, "title": title, "message": text}
             if buttons:
                 payload["click"] = buttons[0][1]
+            if copyables:
+                payload["actions"] = [{"action": "copy", "label": f"Copy reply {i+1}", "value": c}
+                                      for i, c in enumerate(copyables[:3])]
+            elif buttons:
                 payload["actions"] = [{"action": "view", "label": l, "url": u} for l, u in buttons[:3]]
+            if image:
+                payload["attach"] = image
+                payload["filename"] = "photo.jpg"
             r = requests.post(NTFY_SERVER, json=payload, timeout=20)
         elif CHANNEL == "telegram":
-            r = requests.post(
-                f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
-                json={"chat_id": TG_CHAT, "text": html.escape(text), "parse_mode": "HTML",
-                      "reply_markup": {"inline_keyboard": [[{"text": l, "url": u}] for l, u in buttons]}},
-                timeout=20)
+            body = html.escape(text)
+            for c in copyables:
+                body += f"\n\n<code>{html.escape(c)}</code>"
+            markup = {"inline_keyboard": [[{"text": l, "url": u}] for l, u in buttons]}
+            r = None
+            if image and len(body) < 1000:
+                r = requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendPhoto",
+                                  json={"chat_id": TG_CHAT, "photo": image, "caption": body,
+                                        "parse_mode": "HTML", "reply_markup": markup}, timeout=30)
+            if r is None or r.status_code != 200:
+                r = requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
+                                  json={"chat_id": TG_CHAT, "text": body[:4000], "parse_mode": "HTML",
+                                        "reply_markup": markup}, timeout=20)
         elif CHANNEL == "discord":
+            body = text + "".join(f"\n```\n{c}\n```" for c in copyables)
             links = "\n".join(f"[{l}]({u.replace(')', '%29')})" for l, u in buttons)
-            r = requests.post(DISCORD_URL, json={"content": f"{text}\n\n{links}"[:1990]}, timeout=20)
+            payload = {"content": f"**{title}**\n{body}\n\n{links}"[:1990]}
+            if image:
+                payload["embeds"] = [{"image": {"url": image}}]
+            r = requests.post(DISCORD_URL, json=payload, timeout=20)
         elif CHANNEL == "email":
             import smtplib
             from email.mime.text import MIMEText
-            body = "<p>" + html.escape(text).replace("\n", "<br>") + "</p>" + "".join(
-                f'<p><a href="{html.escape(u)}">{html.escape(l)}</a></p>' for l, u in buttons)
+            body = "<p>" + html.escape(text).replace("\n", "<br>") + "</p>"
+            body += "".join(f"<pre>{html.escape(c)}</pre>" for c in copyables)
+            if image:
+                body += f'<p><img src="{html.escape(image)}" style="max-width:100%"></p>'
+            body += "".join(f'<p><a href="{html.escape(u)}">{html.escape(l)}</a></p>' for l, u in buttons)
             msg = MIMEText(body, "html", "utf-8")
             msg["Subject"], msg["From"], msg["To"] = title, SMTP_USER, EMAIL_TO
             with smtplib.SMTP_SSL(SMTP_HOST, 465, timeout=20) as smtp:
@@ -234,37 +498,55 @@ def deliver(text, buttons, title="Bangladesh news draft"):
     return True
 
 
-def send_news_draft(text, article_link):
+def send_post_draft(text, article_link, image, title):
     intent = "https://x.com/intent/post?text=" + quote(text, safe="")
     if len(intent) <= LONG_URL:
         body, buttons = text, [("✅ Post on X", intent)]
-    else:  # very long: copy-paste instead
+    else:
         body = text + "\n\n(Long post: copy the text above, then paste it in X.)"
         buttons = [("✍️ Open X composer", "https://x.com/compose/post")]
     buttons.append(("🔗 Open article", article_link))
-    return deliver(body, buttons)
+    return deliver(body, buttons, title=title, image=image)
 
 
-# ------------------------------------------------------------------ quote / repost queue
+def send_reply_pack(ai, post):
+    if not ai["replies"] and not ai["followup"]:
+        return True
+    query = ai["query"] or post[:40]
+    search = "https://x.com/search?q=" + quote(query, safe="") + "&src=typed_query&f=top"
+    lines = ["Post these under other people's tweets about this story (tap Copy, open the tweet, paste):"]
+    for i, r in enumerate(ai["replies"], 1):
+        lines.append(f"{i}) {r}")
+    if ai["followup"]:
+        lines.append("↩️ Follow-up under YOUR OWN post:\n" + ai["followup"])
+    text = "\n\n".join(lines)
+    print("--- reply pack ---\n" + text + "\n")
+    if DRY_RUN:
+        return True
+    return deliver(text, [("🔎 Find tweets to reply under", search)], title="💬 Reply ideas",
+                   copyables=ai["replies"])
+
+
+# ------------------------------------------------------------------ quote / repost queue + reply desk
 QUOTE_LEADS = ["Official statement:", "Developing:", "Worth a read:", "Latest on this:", "More on this story:"]
 
 
-def next_queued(state):
-    """quotes.txt lines:  <tweet url> | optional comment      or     RT <tweet url>"""
-    if not QUOTES_FILE.exists():
+def next_from_file(path, state_key, state):
+    """lines:  <tweet url> | optional comment/context      or     RT <tweet url>"""
+    if not path.exists():
         return None
-    for line in QUOTES_FILE.read_text(encoding="utf-8").splitlines():
+    for line in path.read_text(encoding="utf-8").splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
             continue
         is_rt = line.upper().startswith("RT ")
         if is_rt:
             line = line[3:].strip()
-        url, _, comment = line.partition("|")
+        url, _, extra = line.partition("|")
         m = re.search(r"status/(\d+)", url)
-        if not m or m.group(1) in state["quoted"]:
+        if not m or m.group(1) in state[state_key]:
             continue
-        return {"id": m.group(1), "rt": is_rt, "comment": comment.strip(), "url": url.strip()}
+        return {"id": m.group(1), "rt": is_rt, "comment": extra.strip(), "url": url.strip()}
     return None
 
 
@@ -283,6 +565,48 @@ def send_quote(q):
     return True if DRY_RUN else deliver(body, buttons, title="Quote/repost draft")
 
 
+def tweet_text(tweet_url):
+    for base in ("https://publish.x.com/oembed", "https://publish.twitter.com/oembed"):
+        try:
+            r = requests.get(base, params={"url": tweet_url, "omit_script": "1"}, timeout=15, headers=UA)
+            if r.status_code == 200:
+                j = r.json()
+                m = re.search(r"<p[^>]*>(.*?)</p>", j.get("html", ""), re.S)
+                if m:
+                    return strip_tags(m.group(1)), j.get("author_name", "")
+        except Exception as e:
+            print("oembed failed:", e)
+    return None, ""
+
+
+def send_reply_desk(t):
+    tweet_url = f"https://x.com/i/status/{t['id']}"
+    text, author = tweet_text(tweet_url)
+    context = t["comment"]
+    if not text and not context:
+        print(f"could not read tweet {t['id']}; add context after a | in reply_targets.txt")
+        return True   # mark as handled so it does not retry forever
+    material = f"TWEET{(' by ' + author) if author else ''}: {text or '(unavailable)'}\nCONTEXT: {context or '(none)'}"
+    out = gemini_json(SYSTEM_REPLY, material)
+    reps = []
+    if isinstance(out, dict):
+        reps = [str(r).strip() for r in out.get("replies", [])
+                if str(r).strip() and len(str(r).strip()) <= 260 and
+                (OUTPUT_LANG != "bn" or bangla_ratio(str(r)) >= 0.6)][:3]
+    if not reps:
+        print(f"no safe reply drafts for tweet {t['id']}")
+        return True
+    msg = f"↩️ Reply drafts for {author or 'this tweet'}:\n\"{(text or context)[:200]}\"\n\n" + \
+          "\n\n".join(f"{i}) {r}" for i, r in enumerate(reps, 1))
+    print("--- reply desk ---\n" + msg + "\n")
+    if DRY_RUN:
+        return True
+    buttons = [(f"↩️ Reply {i}", f"https://x.com/intent/post?in_reply_to={t['id']}&text=" + quote(r, safe=""))
+               for i, r in enumerate(reps, 1)]
+    return deliver(msg, [("👀 Open tweet", tweet_url)] + buttons if CHANNEL != "ntfy" else
+                   [("👀 Open tweet", tweet_url)] + buttons[:2], title="↩️ Reply desk")
+
+
 # ------------------------------------------------------------------ main
 def bd_hour():
     return (dt.datetime.utcnow() + dt.timedelta(hours=6)).hour
@@ -292,11 +616,19 @@ def main():
     state = load_state()
     day_ago = time.time() - 86400
     room = MAX_PER_DAY - len([t for t in state["log"] if t > day_ago])
+    quiet = QUIET_START <= bd_hour() < QUIET_END
+
+    # reply desk first: replies are the priority
+    if not quiet:
+        t = next_from_file(TARGETS_FILE, "replied", state)
+        if t and send_reply_desk(t):
+            state["replied"].append(t["id"])
+
     if room <= 0:
         print("daily cap reached")
+        save_state(state)
         return
 
-    quiet = QUIET_START <= bd_hour() < QUIET_END
     groups = cluster(fetch())
     ranked = sorted(((score(g), g) for g in groups), key=lambda x: -x[0])
     sent = 0
@@ -307,23 +639,61 @@ def main():
             continue
         if any(similar(g[0]["title"], p) for p in state["posted"]):
             continue
-        item = pick_item(g)
-        text = compose(item, sc)
-        print(f"--- score {sc:.1f} ---\n{text}\n")
-        if not DRY_RUN and not send_news_draft(text, item["link"]):
-            break
+
+        item = dict(pick_item(g))
+        item["link"] = real_link(item["link"])
+        image = find_image(g, item)
+        ai = llm_story(g, sc)
+        if ai:
+            text, title = assemble_post(item, ai["post"], item["link"]), "📰 Post draft"
+        else:
+            text, title = fallback_compose(item, sc), "📰 Post draft ⚠️ not rewritten"
+        print(f"--- score {sc:.1f} | image={'yes' if image else 'no'} | ai={'yes' if ai else 'no'} ---\n{text}\n")
+        if not DRY_RUN:
+            if not send_post_draft(text, item["link"], image, title):
+                break
+            if ai and REPLY_PACK:
+                send_reply_pack(ai, ai["post"])
+        elif ai and REPLY_PACK:
+            send_reply_pack(ai, ai["post"])
         state["posted"].append(g[0]["title"])
         state["log"].append(time.time())
         sent += 1
 
     if sent < room and not quiet and random.random() < QUOTE_CHANCE:
-        q = next_queued(state)
+        q = next_from_file(QUOTES_FILE, "quoted", state)
         if q and send_quote(q):
             state["quoted"].append(q["id"])
             state["log"].append(time.time())
 
     save_state(state)
     print(f"done. {'DRY RUN, ' if DRY_RUN else ''}{sent} draft(s)")
+
+
+def pull_latest():
+    """Pick up edits you made to quotes.txt / reply_targets.txt while the job is running."""
+    import subprocess
+    try:
+        subprocess.run(["git", "pull", "--rebase", "--autostash", "-q"], timeout=60, check=False,
+                       capture_output=True)
+    except Exception as e:
+        print("git pull skipped:", e)
+
+
+def run_loop():
+    end = time.time() + LOOP_MINUTES * 60
+    first = True
+    while True:
+        if not first:
+            pull_latest()
+        first = False
+        try:
+            main()
+        except Exception as e:
+            print("run error:", e)
+        if time.time() + LOOP_INTERVAL_MIN * 60 > end:
+            break
+        time.sleep(LOOP_INTERVAL_MIN * 60)
 
 
 if __name__ == "__main__":
@@ -335,5 +705,9 @@ if __name__ == "__main__":
     elif "--test-notify" in sys.argv:
         ok = deliver("✅ Connection works. Drafts will appear here.", [], title="Test")
         print(f"channel={CHANNEL}:", "sent" if ok else "failed")
+        ai = gemini_json('Reply with JSON {"ok": true}', "ping")
+        print("gemini:", "works" if ai else "NOT working (check GEMINI_API_KEY / GEMINI_MODEL)")
+    elif LOOP_MINUTES > 0:
+        run_loop()
     else:
         main()

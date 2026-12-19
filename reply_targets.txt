@@ -1,0 +1,4 @@
+# REPLY DESK. Paste links of tweets you want reply drafts for (big accounts, news outlets, trending posts).
+# One per line:   <tweet url>   or   <tweet url> | extra context in your own words
+# The bot reads the tweet, writes 3 reply drafts in Bangla, and sends them to your phone.
+# Tip: the "Reply ideas" notification with every news draft has a button that searches X for tweets on that story.
