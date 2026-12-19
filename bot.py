@@ -90,21 +90,26 @@ LONG_URL = 1500
 
 
 # ------------------------------------------------------------------ state
+KEYS = ("posted", "log", "quoted", "replied")
+SUFFIX = "_dry" if DRY_RUN else ""      # practice runs keep their own memory and never use up the live limits
+
+
 def load_state():
-    s = json.loads(STATE_FILE.read_text()) if STATE_FILE.exists() else {}
-    s.setdefault("posted", [])
-    s.setdefault("log", [])
-    s.setdefault("quoted", [])
-    s.setdefault("replied", [])
+    full = json.loads(STATE_FILE.read_text()) if STATE_FILE.exists() else {}
+    s = {k: full.setdefault(k + SUFFIX, []) for k in KEYS}
+    s["_full"] = full
     return s
 
 
 def save_state(s):
-    for k in ("posted", "quoted", "replied"):
-        s[k] = s[k][-400:]
+    full = s["_full"]
     cutoff = time.time() - 3 * 86400
-    s["log"] = [t for t in s["log"] if t > cutoff]
-    STATE_FILE.write_text(json.dumps(s, ensure_ascii=False, indent=1))
+    for k in KEYS:
+        items = s[k][-400:]
+        if k == "log":
+            items = [t for t in items if t > cutoff]
+        full[k + SUFFIX] = items
+    STATE_FILE.write_text(json.dumps(full, ensure_ascii=False, indent=1))
 
 
 # ------------------------------------------------------------------ fetching / ranking
@@ -661,7 +666,8 @@ def bd_hour():
 def main():
     state = load_state()
     day_ago = time.time() - 86400
-    room = MAX_PER_DAY - len([t for t in state["log"] if t > day_ago])
+    used = len([t for t in state["log"] if t > day_ago])
+    room = MAX_PER_DAY - used
     quiet = QUIET_START <= bd_hour() < QUIET_END
 
     # reply desk first: replies are the priority
@@ -671,7 +677,8 @@ def main():
             state["replied"].append(t["id"])
 
     if room <= 0:
-        print("daily cap reached")
+        print(f"daily cap reached ({used} drafts in the last 24h, cap is {MAX_PER_DAY}). "
+              f"Raise it with the MAX_PER_DAY setting or wait.")
         save_state(state)
         return
 
