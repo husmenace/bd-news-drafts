@@ -23,8 +23,8 @@ UA = {"User-Agent": "Mozilla/5.0 (compatible; BDNewsDesk/3.0)"}
 # ---- tuning (override with env vars / GitHub Actions variables) ----
 MAX_PER_RUN = int(os.getenv("MAX_PER_RUN", "1"))
 MAX_PER_DAY = int(os.getenv("MAX_PER_DAY", "24"))
-MAX_AGE_MIN = int(os.getenv("MAX_AGE_MIN", "90"))
-MIN_SCORE = float(os.getenv("MIN_SCORE", "2"))
+MAX_AGE_MIN = int(os.getenv("MAX_AGE_MIN", "180"))
+MIN_SCORE = float(os.getenv("MIN_SCORE", "1"))
 QUOTE_CHANCE = float(os.getenv("QUOTE_CHANCE", "0.3"))
 OUTPUT_LANG = os.getenv("OUTPUT_LANG", "bn")                  # bn | en
 REPLY_PACK = os.getenv("REPLY_PACK", "1") == "1"
@@ -675,15 +675,21 @@ def main():
         save_state(state)
         return
 
-    groups = cluster(fetch())
+    items = fetch()
+    groups = cluster(items)
     ranked = sorted(((score(g), g) for g in groups), key=lambda x: -x[0])
+    print(f"found {len(items)} recent items in {len(groups)} stories | top scores: "
+          f"{[round(sc, 1) for sc, _ in ranked[:5]]} | MIN_SCORE={MIN_SCORE} | quiet hours={quiet} | "
+          f"already sent={len(state['posted'])}")
     sent = 0
     for sc, g in ranked:
         if sent >= min(MAX_PER_RUN, room) or sc < MIN_SCORE:
             break
         if quiet and sc < BREAKING_AT:
+            print("skipped (quiet hours, not breaking):", g[0]["title"][:70])
             continue
         if any(similar(g[0]["title"], p) for p in state["posted"]):
+            print("skipped (already sent):", g[0]["title"][:70])
             continue
 
         item = dict(pick_item(g))
