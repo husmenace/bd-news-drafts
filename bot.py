@@ -361,15 +361,19 @@ Three different replies, each at most 240 characters: (1) adds context or a usef
 
 
 def check_text(s, material, titles, limit):
-    if not s or len(s) > limit:
-        return False
+    """Return None if the text is fine, otherwise the reason it was rejected."""
+    if not s:
+        return "it was empty"
+    if len(s) > limit:
+        return f"it was too long ({len(s)} characters, the maximum is {limit})"
     if OUTPUT_LANG == "bn" and bangla_ratio(s) < 0.6:
-        return False
-    if not nums(s) <= allowed_numbers(material):
-        return False
+        return "it must be written mostly in Bangla script"
+    extra = nums(s) - allowed_numbers(material)
+    if extra:
+        return f"it contained numbers that are not in the material: {sorted(extra)}"
     if any(difflib.SequenceMatcher(None, norm(s), norm(t)).ratio() > 0.8 for t in titles):
-        return False
-    return True
+        return "it was too close to the source headline"
+    return None
 
 
 def material_for(group):
@@ -391,18 +395,27 @@ def llm_story(group, sc):
     material = material_for(group)
     extra = "This is major breaking news; you may start the post with the word for BREAKING." if sc >= BREAKING_AT else \
         "Do not use the word BREAKING."
-    out = gemini_json(SYSTEM_STORY, f"MATERIAL:\n{material}\n\nStyle for this one: {random.choice(STYLES)}\n{extra}")
-    if not isinstance(out, dict):
-        return None
+    base = f"MATERIAL:\n{material}\n\nStyle for this one: {random.choice(STYLES)}\n{extra}"
     titles = [i["title"] for i in group]
-    post = str(out.get("post", "")).strip()
-    if not check_text(post, material, titles, 230):
-        print("AI post rejected by fact/format check:", post[:120])
-        return None
-    reps = [str(r).strip() for r in (out.get("replies") or []) if check_text(str(r).strip(), material, [], 260)]
-    fu = str(out.get("followup", "")).strip()
-    return {"post": post, "replies": reps[:3], "followup": fu if check_text(fu, material, [], 260) else "",
-            "query": str(out.get("search_query", "")).strip()}
+    feedback = ""
+    for attempt in (1, 2):
+        out = gemini_json(SYSTEM_STORY, base + feedback)
+        if not isinstance(out, dict):
+            print(f"AI attempt {attempt}: no usable answer from Gemini (see 'gemini error' above if any)")
+            continue
+        post = str(out.get("post", "")).strip()
+        reason = check_text(post, material, titles, 230)
+        if reason:
+            print(f"AI attempt {attempt} rejected: {reason} | {post[:100]}")
+            feedback = f"\n\nYour previous post was rejected because {reason}. Write it again and fix exactly that."
+            continue
+        reps = [str(r).strip() for r in (out.get("replies") or [])
+                if check_text(str(r).strip(), material, [], 260) is None]
+        fu = str(out.get("followup", "")).strip()
+        return {"post": post, "replies": reps[:3],
+                "followup": fu if check_text(fu, material, [], 260) is None else "",
+                "query": str(out.get("search_query", "")).strip()}
+    return None
 
 
 # ------------------------------------------------------------------ composing
