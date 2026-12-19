@@ -1,0 +1,4 @@
+# Quote/repost queue. One per line. The bot posts one every so often (QUOTE_CHANCE) and never repeats.
+# Format A (quote with your own comment):  https://x.com/ISPR_BD/status/1234567890 | Army statement on the incident
+# Format B (quote with an auto line):       https://x.com/BDRedCrescent/status/1234567890
+# Format C (plain repost):                  RT https://x.com/BDRedCrescent/status/1234567890
