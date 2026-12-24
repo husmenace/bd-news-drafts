@@ -134,11 +134,11 @@
   "Bangladesh's ousted leader Hasina plans to end exile in India and return home Saturday, aide says",
   "Earthquake jolts Dhaka, some parts of Bangladesh",
   "৩১ কোটি বই, মেড ইন বাংলাদেশ: প্রধানমন্ত্রী",
-  "5.1 magnitude earthquake strikes Bangladesh, tremors felt in Meghalaya, Assam | India News"
+  "5.1 magnitude earthquake strikes Bangladesh, tremors felt in Meghalaya, Assam | India News",
+  "5.1-magnitude earthquake hits Bangladesh",
+  "Earthquake: বাংলাদেশে ৫.১ মাত্রার ভূমিকম্প! কেঁপে উঠল অসম,মেঘালয়েও অনুভূত কম্পন"
  ],
  "log": [
-  1797834517.1563208,
-  1797835121.7879772,
   1797839732.9233353,
   1797843428.2875447,
   1797844035.0109255,
@@ -216,7 +216,9 @@
   1798087919.2326474,
   1798091364.6484892,
   1798092574.3331575,
-  1798092877.9379861
+  1798092877.9379861,
+  1798095535.4110951,
+  1798095847.317743
  ],
  "quoted": [],
  "replied": []
