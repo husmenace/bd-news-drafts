@@ -148,11 +148,10 @@
   "Bangladesh on edge as Sheikh Hasina prepares to return",
   "Hasina may reach Kolkata on Dec 26, attempt return to Bangladesh by air or land: Awami League leader",
   "ASM Abdur Rob, first to hoist Bangladesh’s national flag, dies",
-  "ভূমিকম্পে কেঁপে উঠল বাংলাদেশ"
+  "ভূমিকম্পে কেঁপে উঠল বাংলাদেশ",
+  "গোপালগঞ্জে নিজেদের গুলিতেই অনেকে নিহত হয়ে থাকতে পারেন: স্বরাষ্ট্রমন্ত্রী"
  ],
  "log": [
-  1797898008.5892112,
-  1797898315.9400637,
   1797901207.408848,
   1797904767.500156,
   1797907837.876971,
@@ -230,7 +229,8 @@
   1798121292.1013558,
   1798123719.6879785,
   1798127206.3576176,
-  1798134016.4364564
+  1798134016.4364564,
+  1798157140.625173
  ],
  "quoted": [],
  "replied": []
