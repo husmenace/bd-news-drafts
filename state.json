@@ -256,12 +256,10 @@
   "Hasina denied entry into Bangladesh at border with India",
   "Ex-MP cricketer Mashrafe, his father arrested in Dhaka",
   "শেখ হাসিনার ফেরার খবরে উত্তাল বাংলাদেশ, সংঘর্ষে নিহত ও ঢাকায় গ্রেফতার ৫৮৮",
-  "Mashrafe Bin Mortaza and his father arrested"
+  "Mashrafe Bin Mortaza and his father arrested",
+  "বাংলাদেশে গ্রেপ্তার প্রাক্তন ক্রিকেট ক্যাপ্টেন মাশরাফি বিন মোর্তাজা"
  ],
  "log": [
-  1798246524.3308618,
-  1798246827.6661224,
-  1798250100.062958,
   1798253132.3930702,
   1798256594.6005595,
   1798260323.5479596,
@@ -342,7 +340,8 @@
   1798480265.467641,
   1798495401.8151553,
   1798499224.1651294,
-  1798502667.250822
+  1798502667.250822,
+  1798508539.6849842
  ],
  "quoted": [],
  "replied": []
