@@ -367,11 +367,11 @@
   "বাউফলে নবম বাংলাদেশ-চীন আবিরা সেতুর উদ্বোধন করলেন প্রধানমন্ত্রী",
   "Bangladesh Awami League calls for 48-hour hartal as Sheikh Hasina alleges 12 killed in Gopalganj crackdown",
   "শিশু আবিরাকে পাশে নিয়ে ‘বাংলাদেশ-চীন মৈত্রী আবিরা সেতু’র ভিত্তিপ্রস্তর স্থাপন প্রধানমন্ত্রীর",
-  "বিদায়ী বছরে ৬৯৬৩ সড়ক দুর্ঘটনায় নিহত ৯২৬২, আহত ১৪৯৮৩"
+  "বিদায়ী বছরে ৬৯৬৩ সড়ক দুর্ঘটনায় নিহত ৯২৬২, আহত ১৪৯৮৩",
+  "At least six killed, dozens injured in Bangladesh violence, local media says At least six people are killed and dozens injured when Bangladesh army-led security forces open fire on supporters of exiled former Prime Minister Sheikh Hasina during a crackdown",
+  "গোপালগঞ্জে শুক্রবারের ঘটনায় ৯ জন নিহত, জানালেন আইজিপি"
  ],
  "log": [
-  1798621803.4248915,
-  1798624424.033879,
   1798627522.6531403,
   1798630856.9618876,
   1798635086.6890056,
@@ -445,7 +445,9 @@
   1798868421.5147722,
   1798869629.779634,
   1798873859.7407942,
-  1798877828.8201394
+  1798877828.8201394,
+  1798882639.078853,
+  1798883542.6905107
  ],
  "quoted": [],
  "replied": []
